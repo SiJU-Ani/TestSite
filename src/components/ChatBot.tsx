@@ -1,18 +1,21 @@
 import { useState, useRef, useEffect } from 'react';
-import { MessageCircle, X, Send, Bot, User, ShoppingCart, Sparkles } from 'lucide-react';
+import { MessageCircle, X, Send, Bot, User, ShoppingCart, Sparkles, Package, CheckCircle, XCircle, Clock } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useCart } from '@/context/CartContext';
+import { useTransactions, Transaction } from '@/context/TransactionContext';
 import { products, Product } from '@/data/products';
 import { toast } from 'sonner';
+import { analyzeUserIntent, generateSmartResponse } from '@/services/huggingface';
 
 interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   products?: Product[];
-  action?: 'added_to_cart' | 'show_products' | 'checkout';
+  transaction?: Transaction;
+  action?: 'added_to_cart' | 'show_products' | 'checkout' | 'show_orders' | 'track_order';
 }
 
 const ChatBot = () => {
@@ -21,13 +24,14 @@ const ChatBot = () => {
     {
       id: '1',
       role: 'assistant',
-      content: "Hi! 👋 I'm your laptop shopping assistant. I can help you find the perfect laptop, add items to your cart, or complete your purchase. What are you looking for today?",
+      content: "Hi! 👋 I'm your AI shopping assistant. I can help you find laptops, manage your cart, track orders, and process transactions. What can I do for you today?",
     },
   ]);
   const [input, setInput] = useState('');
   const [isTyping, setIsTyping] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const { addToCart, items, totalPrice, clearCart } = useCart();
+  const { transactions, addTransaction, getTransaction, cancelTransaction } = useTransactions();
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -35,56 +39,137 @@ const ChatBot = () => {
     }
   }, [messages]);
 
-  const generateResponse = (userMessage: string): Message => {
+  const generateResponse = async (userMessage: string): Promise<Message> => {
     const lowerMessage = userMessage.toLowerCase();
+    
+    // Use AI to analyze intent
+    const intent = await analyzeUserIntent(userMessage);
+    
+    // Handle transaction-specific actions
+    if (intent.action === 'view_orders') {
+      if (transactions.length === 0) {
+        return {
+          id: Date.now().toString(),
+          role: 'assistant',
+          content: "You don't have any orders yet. Would you like to browse our laptop collection?",
+        };
+      }
+      
+      const ordersList = transactions.map((t, idx) => 
+        `${idx + 1}. **${t.orderNumber}** - ${t.items.length} item(s) - $${t.totalAmount.toLocaleString()} - Status: ${getStatusEmoji(t.status)} ${t.status.toUpperCase()}`
+      ).join('\n');
+      
+      return {
+        id: Date.now().toString(),
+        role: 'assistant',
+        content: `Here are your recent orders:\n\n${ordersList}\n\nYou can track any order by saying "track order ${transactions[0].orderNumber}"`,
+        action: 'show_orders',
+      };
+    }
+    
+    if (intent.action === 'track_order') {
+      const orderId = intent.orderId || lowerMessage.match(/#?([A-Z0-9-]+)/)?.[1];
+      if (!orderId) {
+        return {
+          id: Date.now().toString(),
+          role: 'assistant',
+          content: "Please provide an order number. You can say 'track order ORD-12345' or 'where is my order #12345'",
+        };
+      }
+      
+      const transaction = getTransaction(orderId);
+      if (!transaction) {
+        return {
+          id: Date.now().toString(),
+          role: 'assistant',
+          content: `I couldn't find order "${orderId}". Please check the order number and try again.`,
+        };
+      }
+      
+      const itemsList = transaction.items.map(i => `• ${i.product.name} (×${i.quantity})`).join('\n');
+      return {
+        id: Date.now().toString(),
+        role: 'assistant',
+        content: `📦 **Order ${transaction.orderNumber}**\n\nStatus: ${getStatusEmoji(transaction.status)} **${transaction.status.toUpperCase()}**\nDate: ${transaction.date.toLocaleDateString()}\nTracking: ${transaction.trackingNumber}\n\nItems:\n${itemsList}\n\nTotal: $${transaction.totalAmount.toLocaleString()}`,
+        transaction,
+        action: 'track_order',
+      };
+    }
+    
+    if (intent.action === 'cancel_order') {
+      const orderId = intent.orderId || lowerMessage.match(/#?([A-Z0-9-]+)/)?.[1];
+      if (!orderId) {
+        return {
+          id: Date.now().toString(),
+          role: 'assistant',
+          content: "Please provide an order number to cancel. Say 'cancel order ORD-12345'",
+        };
+      }
+      
+      const success = cancelTransaction(orderId);
+      if (success) {
+        toast.success('Order cancelled successfully');
+        return {
+          id: Date.now().toString(),
+          role: 'assistant',
+          content: `✅ Order ${orderId} has been cancelled. Your refund will be processed within 3-5 business days.`,
+        };
+      } else {
+        return {
+          id: Date.now().toString(),
+          role: 'assistant',
+          content: `❌ Unable to cancel order ${orderId}. It may have already shipped or doesn't exist.`,
+        };
+      }
+    }
     
     // Check for greetings
     if (lowerMessage.match(/^(hi|hello|hey|good morning|good afternoon)/)) {
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: "Hello! 😊 I'm here to help you find the perfect laptop. You can ask me about gaming laptops, business laptops, or any specific brand. What interests you?",
+        content: "Hello! 😊 I'm your AI assistant for laptops and orders. I can help you:\n• Browse & buy laptops\n• Track your orders\n• Manage your cart\n\nWhat would you like to do?",
       };
     }
 
     // Check for checkout intent
-    if (lowerMessage.includes('checkout') || lowerMessage.includes('buy') || lowerMessage.includes('purchase') || lowerMessage.includes('order')) {
+    if (intent.action === 'checkout' || lowerMessage.includes('checkout') || lowerMessage.includes('buy') || lowerMessage.includes('purchase')) {
       if (items.length === 0) {
         return {
           id: Date.now().toString(),
           role: 'assistant',
-          content: "Your cart is empty! Would you like me to show you some popular laptops? Just ask about gaming, business, or budget laptops.",
+          content: "Your cart is empty! Would you like me to show you some popular laptops? Try 'show gaming laptops' or 'show business laptops'.",
         };
       }
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: `Great! Your cart has ${items.length} item(s) totaling $${totalPrice.toLocaleString()}. To complete your purchase, please click the button below. I'll process your order right away! 🎉`,
+        content: `Perfect! Your cart has ${items.length} item(s) totaling **$${totalPrice.toLocaleString()}**. Click below to complete your purchase! 🎉`,
         action: 'checkout',
       };
     }
 
     // Check for cart viewing
-    if (lowerMessage.includes('cart') || lowerMessage.includes('what do i have') || lowerMessage.includes('my items')) {
+    if (intent.action === 'view_cart' || lowerMessage.includes('cart') || lowerMessage.includes('what do i have')) {
       if (items.length === 0) {
         return {
           id: Date.now().toString(),
           role: 'assistant',
-          content: "Your cart is currently empty. Let me help you find something great! Are you interested in gaming, business, or everyday laptops?",
+          content: "Your cart is empty. Let me help you find something! Try 'show gaming laptops' or 'budget laptops'.",
         };
       }
-      const cartSummary = items.map(i => `• ${i.product.name} (×${i.quantity})`).join('\n');
+      const cartSummary = items.map(i => `• ${i.product.name} (×${i.quantity}) - $${(i.product.price * i.quantity).toLocaleString()}`).join('\n');
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: `Here's what's in your cart:\n\n${cartSummary}\n\nTotal: $${totalPrice.toLocaleString()}\n\nWould you like to checkout or continue shopping?`,
+        content: `🛒 **Your Cart**\n\n${cartSummary}\n\n**Total: $${totalPrice.toLocaleString()}**\n\nReady to checkout?`,
       };
     }
 
     // Check for adding specific product
     const addMatch = lowerMessage.match(/add (.+?) to cart|buy (.+)|get (.+)/);
-    if (addMatch) {
-      const productQuery = (addMatch[1] || addMatch[2] || addMatch[3]).toLowerCase();
+    if (addMatch || intent.action === 'add_to_cart') {
+      const productQuery = (addMatch?.[1] || addMatch?.[2] || addMatch?.[3] || intent.product || '').toLowerCase();
       const foundProduct = products.find(p => 
         p.name.toLowerCase().includes(productQuery) || 
         p.brand.toLowerCase().includes(productQuery)
@@ -97,14 +182,14 @@ const ChatBot = () => {
           return {
             id: Date.now().toString(),
             role: 'assistant',
-            content: `Excellent choice! ✅ I've added the **${foundProduct.name}** to your cart for **$${foundProduct.price.toLocaleString()}**. Would you like to continue shopping or proceed to checkout?`,
+            content: `✅ Added **${foundProduct.name}** to your cart for **$${foundProduct.price.toLocaleString()}**!\n\nContinue shopping or ready to checkout?`,
             action: 'added_to_cart',
           };
         } else {
           return {
             id: Date.now().toString(),
             role: 'assistant',
-            content: `I'm sorry, the ${foundProduct.name} is currently out of stock. Would you like me to suggest a similar alternative?`,
+            content: `Sorry, the ${foundProduct.name} is out of stock. Would you like a similar alternative?`,
           };
         }
       }
@@ -116,7 +201,7 @@ const ChatBot = () => {
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: "Here are our top gaming laptops with powerful GPUs and high refresh displays! Just say 'add [laptop name] to cart' to purchase:",
+        content: "Here are our top gaming laptops! Just say 'add [laptop name] to cart' to purchase:",
         products: gamingLaptops,
         action: 'show_products',
       };
@@ -128,7 +213,7 @@ const ChatBot = () => {
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: "Here are our best business and professional laptops, perfect for productivity:",
+        content: "Here are our best business laptops:",
         products: businessLaptops,
         action: 'show_products',
       };
@@ -140,7 +225,7 @@ const ChatBot = () => {
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: "Here are our most affordable options that still deliver great performance:",
+        content: "Here are our most affordable options:",
         products: budgetLaptops,
         action: 'show_products',
       };
@@ -165,21 +250,46 @@ const ChatBot = () => {
       return {
         id: Date.now().toString(),
         role: 'assistant',
-        content: "Here's our complete laptop collection! Say 'add [name] to cart' to add any:",
+        content: "Here's our laptop collection:",
         products: products.slice(0, 4),
         action: 'show_products',
       };
     }
 
-    // Default response
-    return {
-      id: Date.now().toString(),
-      role: 'assistant',
-      content: "I can help you with:\n\n• **Browse laptops** - 'Show me gaming laptops'\n• **Search brands** - 'Show me Apple laptops'\n• **Add to cart** - 'Add MacBook Pro to cart'\n• **Checkout** - 'I want to checkout'\n• **View cart** - 'What's in my cart?'\n\nWhat would you like to do?",
+    // Use AI for custom response
+    try {
+      const smartResponse = await generateSmartResponse(userMessage, {
+        cartItems: items.length,
+        totalPrice: totalPrice,
+      });
+      
+      return {
+        id: Date.now().toString(),
+        role: 'assistant',
+        content: smartResponse,
+      };
+    } catch (error) {
+      // Default response
+      return {
+        id: Date.now().toString(),
+        role: 'assistant',
+        content: "I can help you:\n• **Browse** - 'Show gaming laptops'\n• **Shop** - 'Add MacBook to cart'\n• **Orders** - 'Track my orders'\n• **Checkout** - 'Complete purchase'\n\nWhat would you like?",
+      };
+    }
+  };
+  
+  const getStatusEmoji = (status: Transaction['status']): string => {
+    const statusEmojis = {
+      pending: '⏳',
+      processing: '📦',
+      shipped: '🚚',
+      delivered: '✅',
+      cancelled: '❌',
     };
+    return statusEmojis[status] || '📋';
   };
 
-  const handleSend = () => {
+  const handleSend = async () => {
     if (!input.trim()) return;
 
     const userMessage: Message = {
@@ -192,12 +302,21 @@ const ChatBot = () => {
     setInput('');
     setIsTyping(true);
 
-    // Simulate typing delay
-    setTimeout(() => {
-      const response = generateResponse(input);
-      setMessages(prev => [...prev, response]);
+    // Simulate typing delay with AI processing
+    try {
+      const response = await generateResponse(input);
+      setTimeout(() => {
+        setMessages(prev => [...prev, response]);
+        setIsTyping(false);
+      }, 800);
+    } catch (error) {
+      setMessages(prev => [...prev, {
+        id: Date.now().toString(),
+        role: 'assistant',
+        content: "I'm having trouble processing that. Please try again!",
+      }]);
       setIsTyping(false);
-    }, 800);
+    }
   };
 
   const handleQuickAction = (action: string) => {
@@ -209,14 +328,19 @@ const ChatBot = () => {
   };
 
   const handleCheckout = () => {
+    const transaction = addTransaction(items, totalPrice);
+    
     toast.success('Order placed successfully! 🎉', {
-      description: `Total: $${totalPrice.toLocaleString()}. Thank you for shopping with us!`,
+      description: `Order ${transaction.orderNumber} - Total: $${totalPrice.toLocaleString()}`,
     });
+    
     clearCart();
+    
     setMessages(prev => [...prev, {
       id: Date.now().toString(),
       role: 'assistant',
-      content: "🎊 Your order has been placed! You'll receive a confirmation email shortly. Thank you for shopping with TechLaptops! Is there anything else I can help you with?",
+      content: `🎊 **Order Confirmed!**\n\nOrder Number: **${transaction.orderNumber}**\nTracking: ${transaction.trackingNumber}\nTotal: **$${totalPrice.toLocaleString()}**\n\nYou'll receive a confirmation email shortly. You can track your order anytime by saying "track order ${transaction.orderNumber}"`,
+      transaction,
     }]);
   };
 
@@ -249,8 +373,8 @@ const ChatBot = () => {
               <Sparkles className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="font-semibold">Shopping Assistant</h3>
-              <p className="text-xs text-primary-foreground/80">Ask me anything about laptops!</p>
+              <h3 className="font-semibold">AI Shopping Assistant</h3>
+              <p className="text-xs text-primary-foreground/80">Powered by Hugging Face AI</p>
             </div>
           </div>
         </div>
@@ -342,7 +466,7 @@ const ChatBot = () => {
         {/* Quick actions */}
         <div className="px-4 pb-2">
           <div className="flex gap-2 overflow-x-auto pb-2">
-            {['Show gaming laptops', 'Best sellers', 'View cart'].map((action) => (
+            {['Show gaming laptops', 'My orders', 'View cart'].map((action) => (
               <button
                 key={action}
                 onClick={() => handleQuickAction(action)}
